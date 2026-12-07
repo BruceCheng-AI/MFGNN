@@ -149,19 +149,18 @@ def meta_learing(train_val_loader, hidden_dim, meta_lr, adapt_steps, epochs, adj
     # 设置随机种子
     set_random_seed(42)
     # 模型架构参数
-    num_heads = 4        # 增加注意力头数以捕获更复杂的关系
-    edge_hidden_dim = 32 # 增加边特征维度以更好地建模节点间关系
-    num_layers = 2        # 增加层数以提取更深层次的特征
-    dropout = 0.1         # 适当增加dropout以防止过拟合
+    num_heads = 4
+    edge_hidden_dim = 32
+    num_layers = 2
+    dropout = 0.1
 
     # 元学习超参数
-    max_norm = 1.0        # 适当放宽梯度裁剪以允许更大的参数更新
-    task_batch_size = 4   # 增加任务批次大小以提高泛化性
+    max_norm = 1.0
+    task_batch_size = 4
 
-    # 创建训练和测试的元任务数据集
+    # 将拟合窗口划分为 10 个元任务。
     train_meta_tasks = create_sequential_meta_tasks(train_val_loader, num_tasks=10)
 
-    # 合并两个任务列表：10个原任务和7个星期任务
     all_meta_tasks = train_meta_tasks
 
 
@@ -432,7 +431,6 @@ def fine_tune_model(
             if mixed_precision and device.type == 'cuda':
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                # 增加梯度裁剪阈值，允许更大的更新
                 torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm=5.0)
                 scaler.step(optimizer)
                 scaler.update()
