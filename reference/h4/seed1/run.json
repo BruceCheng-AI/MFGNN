@@ -1,0 +1,63 @@
+{
+  "status": "complete",
+  "start_time": "2026-07-06T02:47:15.657780+00:00",
+  "end_time": "2026-07-06T03:07:45.005820+00:00",
+  "config": "h4_hd64",
+  "horizon": 4,
+  "hidden_dim": 64,
+  "seed": 1,
+  "data_hashes": {
+    "StreetSZ.geo": "e57f443d8a07a4bba70975571588ba0e89ec8459e92842c02d8482ad5bc5936f",
+    "StreetSZ.rel": "b6f44257abd1501a77435c3c5f6d2eecbfcb89b2ccf6d49e5fe1fc538b682d87",
+    "StreetSZ.dyna": "c267ddcb554a6a2aaaf812324a78044a8f090cbf4a365faf3916cbc5f2fd441c",
+    "StreetSZ.ext": "bcfdbdc4a49d5a9291be8076535cf35138399d782a240e31d72b120d78d9b64a",
+    "StreetSZ.fut": "d57213a76bdd13bcfd5e2d47fe06846bda7c9c0ca323bf77baf6341864266bdf"
+  },
+  "parameters": {
+    "sequence_length": 8,
+    "batch_size": 16,
+    "train_val_ratio": 0.7,
+    "train_ratio": 0.6,
+    "val_ratio": 0.1,
+    "meta_lr": 0.001,
+    "meta_epochs": 400,
+    "threshold": 0.2,
+    "scaling_factor": 0.6,
+    "adapt_steps": 2,
+    "task_batch_size": 4,
+    "fine_tune_epochs": 3,
+    "fast_lr": 0.0005,
+    "num_heads": 4,
+    "edge_hidden_dim": 32,
+    "num_layers": 2,
+    "dropout": 0.1
+  },
+  "full_test_shape": [
+    643,
+    4,
+    74,
+    2
+  ],
+  "scenario_counts": {
+    "full_test": {
+      "sample_count": 643,
+      "selected_scalar_count": 380656
+    },
+    "all_anomalous": {
+      "sample_count": 386,
+      "selected_scalar_count": 228512
+    },
+    "abnormal_weather": {
+      "sample_count": 114,
+      "selected_scalar_count": 67488
+    },
+    "public_holiday": {
+      "sample_count": 86,
+      "selected_scalar_count": 50912
+    },
+    "major_event": {
+      "sample_count": 257,
+      "selected_scalar_count": 152144
+    }
+  }
+}

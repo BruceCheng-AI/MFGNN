@@ -1,166 +1,41 @@
-# MFGNN Package
+# MFGNN on StreetSZ
 
-This repository provides a cleaned and runnable release of the MFGNN pipeline for few-shot traffic forecasting on the StreetSZ dataset.
+Reproduction materials for *Multi-source Graph Meta-learning for Few-Shot Traffic Forecasting under Anomalous Events* (IJTST-D-26-00162). The default entry point uses the source training and evaluation modules from the archived MFGNN experiments.
 
-It includes:
+![StreetSZ coverage and event-day counts](assets/streetsz_dataset_overview.png)
 
-- the core MFGNN model implementation
-- Reptile-style meta-learning
-- anomalous-event fine-tuning and evaluation
-- the StreetSZ dataset files used by the package
+## Reproduce the experiments
 
-## StreetSZ Overview
+Use Python 3.10+ in a fresh environment. Install PyTorch for the desired hardware, then run these commands from the repository root. A CUDA GPU is recommended for training.
 
-![StreetSZ dataset overview](assets/streetsz_dataset_overview.png)
-
-The figure above summarizes the StreetSZ dataset, including its spatial coverage, data modalities, and anomalous-event statistics.
-
-## Repository Structure
-
-```text
-MFGNN/
-|-- assets/
-|   `-- streetsz_dataset_overview.png
-|-- StreetSZ/
-|   |-- StreetSZ.geo
-|   |-- StreetSZ.rel
-|   |-- StreetSZ.dyna
-|   |-- StreetSZ.ext
-|   |-- StreetSZ.fut
-|   |-- StreetSZ.his
-|   |-- Street_Attr.csv
-|   |-- config.json
-|   `-- shp/
-|-- mfgnn/
-|   |-- __init__.py
-|   |-- data.py
-|   |-- model.py
-|   `-- train.py
-|-- run_mfgnn.py
-|-- run_full.bat
-|-- run_smoke_test.bat
-|-- requirements.txt
-`-- README.md
+```sh
+python -m pip install -r requirements.txt
+python verify_release.py
+python run_mfgnn.py --dry-run
+python run_mfgnn.py --configs h4_hd64,h8_hd64 --seeds 0,1,2
 ```
 
-## Requirements
+The last command runs the six reported 64-hidden-unit configurations. On Windows, `run_full.bat` forwards arguments to the same runner. Each run writes its manifest, full-test predictions and targets, event indices and scenario metrics under `paper_runs/`. To repeat one run in a new output directory:
 
-- Python 3.10+
-- PyTorch
-- numpy
-- pandas
-- tqdm
-
-Install dependencies with:
-
-```bash
-pip install -r requirements.txt
+```sh
+python run_mfgnn.py --configs h4_hd64 --seeds 0 --output-root repeat_12h
 ```
 
-## Dataset Directory
+## Archived protocol
 
-The repository already includes `StreetSZ/`, so the default command can run without passing `--dataset-dir`.
+Each of 74 sub-districts has 2,153 timestamps at three-hour intervals from 00:00 UTC on 1 March to 00:00 UTC on 25 November 2018. Daily event counts use the 269 complete UTC days through 24 November. Any nonzero forecast-time indicator at any sub-district marks a day. There are 108 abnormal-weather days, 19 public holidays and 66 major-event days, with 166 distinct anomalous days. The final midnight observation is retained for forecasting. The five experiment inputs are the .dyna, .ext, .fut, .geo and .rel files listed in each reference manifest. The auxiliary .his file supplied with earlier releases covers a shorter interval and is unused by the paper runner.
 
-If needed, you can still specify the dataset path explicitly:
+| Horizon | Full test windows | Any event | Weather | Holiday | Major event |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 12 h (4 steps) | 643 | 386 | 114 | 86 | 257 |
+| 24 h (8 steps) | 643 | 442 | 172 | 94 | 289 |
 
-```bash
-python run_mfgnn.py --dataset-dir "E:\path\to\StreetSZ"
-```
+All runs used an 8-step input, a hidden dimension of 64, 400 meta-training epochs and 3 epochs of Lion fine-tuning with L1 loss. The archived settings record a GCACS threshold of 0.2 and scale of 0.6. The archived training loop does not call the GCACS adjustment function. The outer AdamW update uses the final selected task's parameter difference after gradient clipping. Reported metrics therefore do not measure a GCACS effect.
 
-If `--dataset-dir` is omitted, `run_mfgnn.py` automatically searches several common locations and prints a clear error message if no complete StreetSZ dataset is found.
+The source pipeline computed normalization statistics across all windows before splitting. The fitting pool takes the first floor(0.7 N) windows, and testing starts after floor(0.6 N) + floor(0.1 N) windows, where N is the number of sliding windows. One 24-h window is included in both pools due to rounding. Adjacent overlapping windows can also share timestamps. Fitting windows are shuffled before grouping into ten tasks. These details matter when interpreting the archived scores or comparing against a leakage-controlled evaluation.
 
-## Quick Start
+## Reference results
 
-Run the default training, fine-tuning, and evaluation pipeline:
+`reference/h4/` and `reference/h8/` contain the archived per-seed parameters, SHA-256 digests, sample counts and metrics. Machine-specific paths were omitted from the public manifests. `reference/MAE_summary.csv` lists means and sample standard deviations. The MFGNN(M) category rows use predictions from the mixed-event adaptation filtered by category. The rows with a `_specific` suffix use category-specific adaptation. Numerical results from fresh training can depend on the PyTorch environment and hardware.
 
-```bash
-python run_mfgnn.py
-```
-
-On Windows, you can also use:
-
-```bat
-run_full.bat
-```
-
-## Smoke Test
-
-For a fast CPU-only validation run:
-
-```bat
-run_smoke_test.bat
-```
-
-This smoke test uses:
-
-- `meta_epochs=1`
-- `fine_tune_epochs=1`
-- `num_tasks=1`
-- `task_batch_size=1`
-- `batch_size=2`
-- `device=cpu`
-
-You can still override arguments, for example:
-
-```bat
-run_smoke_test.bat --dataset-dir "E:\path\to\StreetSZ"
-```
-
-## Resume From a Meta Checkpoint
-
-```bash
-python run_mfgnn.py --meta-checkpoint ".\mfgnn_outputs\mfgnn_checkpoints\mfgnn_meta_epoch200.pt"
-```
-
-## Default Configuration
-
-The default configuration follows the original notebook settings:
-
-- `sequence_length=8`
-- `forecast_horizon=4`
-- `hidden_dim=64`
-- `num_heads=4`
-- `edge_hidden_dim=32`
-- `num_layers=2`
-- `dropout=0.1`
-- `num_tasks=10`
-- `support_ratio=0.8`
-- `task_batch_size=4`
-- `adapt_steps=2`
-- `meta_lr=1e-3`
-- `fine_tune_lr=5e-4`
-- `meta_epochs=200`
-- `fine_tune_epochs=15`
-
-## Outputs
-
-The pipeline writes results into `mfgnn_outputs/` by default:
-
-- `mfgnn_checkpoints/mfgnn_meta_epoch*.pt`
-- `mfgnn_checkpoints/mfgnn_final_finetuned.pt`
-- `mfgnn_meta_loss_history.csv`
-- `mfgnn_config.json`
-- `mfgnn_metrics.json`
-
-`mfgnn_metrics.json` contains:
-
-- `full_test`
-- `all_anomalous`
-- `alert_weather`
-- `holiday`
-- `event`
-
-Each scenario includes:
-
-- `overall`
-- `traffic_speed`
-- `TPI`
-
-## Validation Note
-
-This release has been smoke-tested locally with:
-
-- a minimal train/fine-tune/evaluate run
-- resume-from-checkpoint execution
-
-Training speed and final metrics may vary depending on hardware and environment.
+The earlier modular implementation remains available as `run_legacy.py`. The existing `run_smoke_test.bat` exercises that implementation. For a short check of the paper training path, use `python run_mfgnn.py --configs h4_hd64 --seeds 0 --meta-epochs 1 --fine-tune-epochs 1 --output-root paper_smoke`.

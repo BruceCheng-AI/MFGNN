@@ -2,7 +2,7 @@
 setlocal
 
 set "SCRIPT_DIR=%~dp0"
-python "%SCRIPT_DIR%run_mfgnn.py" ^
+python "%SCRIPT_DIR%run_legacy.py" ^
   --meta-epochs 1 ^
   --fine-tune-epochs 1 ^
   --num-tasks 1 ^

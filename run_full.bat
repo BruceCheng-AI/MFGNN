@@ -1,7 +1,3 @@
 @echo off
-setlocal
-
-set "SCRIPT_DIR=%~dp0"
-python "%SCRIPT_DIR%run_mfgnn.py" %*
-
-endlocal
+python "%~dp0run_mfgnn.py" %*
+exit /b %errorlevel%
