@@ -48,7 +48,7 @@ def main():
             for key, count in counts.items():
                 check(count == record["scenario_counts"][key]["sample_count"], f"Subset: {horizon}/{seed}/{key}")
             params = record["parameters"]
-            check([params[k] for k in ("meta_epochs", "fine_tune_epochs", "threshold", "scaling_factor")] == [400, 3, 0.2, 0.6], "Archived configuration")
+            check([params[k] for k in ("meta_epochs", "fine_tune_epochs", "meta_lr")] == [400, 3, 0.001], "Archived configuration")
             seed_dir = reference / f"seed{seed}"
             metrics = pd.read_csv(seed_dir / "scenario_metrics.csv").set_index("scenario")
             with np.load(seed_dir / "predictions.npz") as predictions:

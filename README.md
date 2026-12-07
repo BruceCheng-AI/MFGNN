@@ -17,7 +17,7 @@ To rerun the paper experiments from the repository root, use:
 python run_mfgnn.py
 ```
 
-Results are saved in `paper_runs/`. See the [training settings](docs/training.md) for optional configurations and a short test run.
+The runner uses `mfgnn/preprocessing.py` to build the StreetSZ windows and `mfgnn/train.py` for meta-training and fine-tuning. Results are saved in `paper_runs/`. See the [training settings](docs/training.md) for optional configurations and a short test run.
 
 ## StreetSZ
 

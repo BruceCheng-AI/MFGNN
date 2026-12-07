@@ -7,7 +7,7 @@
     scenario_indices_from_dataset,
 )
 from .model import MFGNN
-from .train import (
+from .legacy_train import (
     FineTuneConfig,
     MetaTrainConfig,
     build_scenario_loaders,

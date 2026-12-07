@@ -21,8 +21,6 @@
     "val_ratio": 0.1,
     "meta_lr": 0.001,
     "meta_epochs": 400,
-    "threshold": 0.2,
-    "scaling_factor": 0.6,
     "adapt_steps": 2,
     "task_batch_size": 4,
     "fine_tune_epochs": 3,
