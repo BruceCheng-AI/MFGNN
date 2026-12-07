@@ -4,28 +4,20 @@ Code and data for *Multi-source Graph Meta-learning for Few-Shot Traffic Forecas
 
 ## Reproduce the results
 
-From the repository root, install the dependencies with Python 3.10 or later. To check the published scores against the saved predictions, run:
+Install the dependencies with Python 3.10 or later and check the saved predictions against the reported scores.
 
 ```sh
 python -m pip install -r requirements.txt
 python verify_release.py
 ```
 
-To train the six models (12 h and 24 h, seeds 0, 1 and 2):
+To rerun the paper experiments from the repository root, use:
 
 ```sh
-python run_mfgnn.py --configs h4_hd64,h8_hd64 --seeds 0,1,2
+python run_mfgnn.py
 ```
 
-Each run uses eight input steps, 64 hidden units, 400 meta-training epochs and three epochs of Lion fine-tuning with L1 loss. In the reported runs, the outer AdamW learning rate was fixed at 0.001 for all parameter groups. Add `--gcacs` to train with gradient-cosine scaling (default threshold 0.2, factor 0.6). Outputs go to `paper_runs/`, or `paper_runs/gcacs/` with scaling.
-
-For a short training run:
-
-```sh
-python run_mfgnn.py --configs h4_hd64 --seeds 0 --meta-epochs 1 --fine-tune-epochs 1 --output-root paper_smoke
-```
-
-On Windows, `run_full.bat` calls the same training script. `run_smoke_test.bat` runs the earlier implementation in `run_legacy.py`.
+Results are saved in `paper_runs/`. See the [training settings](docs/training.md) for optional configurations and a short test run.
 
 ## StreetSZ
 
