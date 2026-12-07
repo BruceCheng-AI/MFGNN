@@ -7,10 +7,8 @@ import gc
 import hashlib
 import json
 import os
-import random
 import shutil
 import sys
-import types
 from pathlib import Path
 from typing import Iterable
 
@@ -81,22 +79,6 @@ def data_hashes(data_dir: Path) -> dict[str, str]:
         path = data_dir / name
         hashes[name] = file_hash(path) if path.exists() else "missing"
     return hashes
-
-
-def set_all_seeds(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    try:
-        import torch
-
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.enabled = False
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-    except Exception:
-        pass
 
 
 def safe_reset_run_dir(run_dir: Path, allowed_root: Path) -> None:
@@ -189,83 +171,6 @@ def pushd(path: Path):
         os.chdir(original)
 
 
-def import_old_modules(root: Path):
-    install_lion_fallback()
-    notebooks_dir = root
-    if str(notebooks_dir) not in sys.path:
-        sys.path.insert(0, str(notebooks_dir))
-    from scripts.preprocessing import load
-    from scripts import meta_learning
-
-    meta_learning.plt.show = lambda *args, **kwargs: None
-    return load, meta_learning
-
-
-def install_lion_fallback() -> None:
-    if "lion_pytorch" in sys.modules:
-        return
-    try:
-        import lion_pytorch  # noqa: F401
-
-        return
-    except ModuleNotFoundError:
-        pass
-
-    import torch
-    from torch.optim import Optimizer
-
-    class Lion(Optimizer):
-        def __init__(self, params, lr=1e-4, betas=(0.9, 0.99), weight_decay=0.0):
-            if lr <= 0.0:
-                raise ValueError(f"Invalid learning rate: {lr}")
-            defaults = dict(lr=lr, betas=betas, weight_decay=weight_decay)
-            super().__init__(params, defaults)
-
-        @torch.no_grad()
-        def step(self, closure=None):
-            loss = None
-            if closure is not None:
-                with torch.enable_grad():
-                    loss = closure()
-            for group in self.param_groups:
-                lr = group["lr"]
-                beta1, beta2 = group["betas"]
-                wd = group["weight_decay"]
-                for p in group["params"]:
-                    if p.grad is None:
-                        continue
-                    grad = p.grad
-                    if grad.is_sparse:
-                        raise RuntimeError("Lion does not support sparse gradients")
-                    if wd != 0:
-                        p.mul_(1 - lr * wd)
-                    state = self.state[p]
-                    if len(state) == 0:
-                        state["exp_avg"] = torch.zeros_like(p)
-                    exp_avg = state["exp_avg"]
-                    update = exp_avg * beta1 + grad * (1 - beta1)
-                    p.add_(update.sign(), alpha=-lr)
-                    exp_avg.mul_(beta2).add_(grad, alpha=1 - beta2)
-            return loss
-
-    module = types.ModuleType("lion_pytorch")
-    module.Lion = Lion
-    sys.modules["lion_pytorch"] = module
-
-
-def patch_old_seed(meta_learning, seed: int) -> None:
-    def seeded(_seed: int | None = None) -> None:
-        del _seed
-        set_all_seeds(seed)
-        meta_learning.random.seed(seed)
-        meta_learning.np.random.seed(seed)
-        meta_learning.torch.manual_seed(seed)
-        if meta_learning.torch.cuda.is_available():
-            meta_learning.torch.cuda.manual_seed_all(seed)
-
-    meta_learning.set_random_seed = seeded
-
-
 def summarize_outputs(run_dir: Path, output_dir: Path, horizon: int, hidden_dim: int, seed: int, test_loader) -> dict:
     num_nodes = len(test_loader.dataset.node)
     target_dim = 2
@@ -349,7 +254,9 @@ def summarize_outputs(run_dir: Path, output_dir: Path, horizon: int, hidden_dim:
 
 
 def run_one(args: argparse.Namespace, config: str, seed: int) -> dict[str, object]:
-    root = workspace_root()
+    from mfgnn import train
+    from mfgnn.preprocessing import load
+
     data_dir = args.data_dir.resolve()
     output_root = args.output_root.resolve()
     horizon, hidden_dim = parse_config(config)
@@ -381,9 +288,7 @@ def run_one(args: argparse.Namespace, config: str, seed: int) -> dict[str, objec
             "val_ratio": args.val_ratio,
             "meta_lr": args.meta_lr,
             "meta_epochs": args.meta_epochs,
-            "outer_lr_policy": "gcacs" if args.gcacs else "fixed",
-            "threshold": args.threshold,
-            "scaling_factor": args.scaling_factor,
+            "outer_lr_policy": "fixed",
             "adapt_steps": args.adapt_steps,
             "task_batch_size": 4,
             "fine_tune_epochs": args.fine_tune_epochs,
@@ -398,9 +303,7 @@ def run_one(args: argparse.Namespace, config: str, seed: int) -> dict[str, objec
     }
     write_json(manifest_path, manifest)
 
-    load, meta_learning = import_old_modules(root)
-    patch_old_seed(meta_learning, seed)
-    set_all_seeds(seed)
+    train.set_random_seed(seed)
 
     geo = pd.read_csv(data_dir / "StreetSZ.geo")
     rel = pd.read_csv(data_dir / "StreetSZ.rel")
@@ -429,21 +332,20 @@ def run_one(args: argparse.Namespace, config: str, seed: int) -> dict[str, objec
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
     work_dir = run_dir / "_work"
     with pushd(work_dir):
-        model, old_output_dir = meta_learning.meta_learing(
+        model, old_output_dir = train.meta_train(
+            seed=seed,
             train_val_loader=train_val_loader,
             hidden_dim=hidden_dim,
             meta_lr=args.meta_lr,
             adapt_steps=args.adapt_steps,
             epochs=args.meta_epochs,
             adjacency_matrix=adjacency_matrix,
-            use_gcacs=args.gcacs,
-            threshold=args.threshold,
-            scaling_factor=args.scaling_factor,
             device=device,
             forecast_horizon=horizon,
         )
         old_output_path = Path(old_output_dir).resolve()
-        meta_learning.fine_tune(
+        train.fine_tune(
+            seed=seed,
             model=model,
             train_val_loader=train_val_loader,
             test_loader=test_loader,
@@ -500,9 +402,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--meta-lr", type=float, default=1e-3)
     parser.add_argument("--meta-epochs", type=int, default=400)
-    parser.add_argument("--threshold", "--gcacs-threshold", type=float, default=0.2)
-    parser.add_argument("--gcacs", action="store_true", help="Scale outer AdamW learning rates by gradient cosine similarity.")
-    parser.add_argument("--scaling-factor", type=float, default=0.6)
     parser.add_argument("--adapt-steps", type=int, default=2)
     parser.add_argument("--fine-tune-epochs", type=int, default=3)
     parser.add_argument("--fast-lr", type=float, default=5e-4)
@@ -519,10 +418,14 @@ def main() -> None:
     configs = parse_csv(args.configs)
     seeds = parse_int_csv(args.seeds)
     planned = [{"config": config, "horizon": parse_config(config)[0], "hidden_dim": parse_config(config)[1], "seed": seed} for config, seed in iter_requested_runs(configs, seeds)]
-    if args.gcacs:
-        args.output_root = args.output_root / "gcacs"
     if args.dry_run:
-        print(json.dumps({"planned_runs": planned, "outer_lr_policy": "gcacs" if args.gcacs else "fixed", "meta_epochs": args.meta_epochs, "fine_tune_epochs": args.fine_tune_epochs, "threshold": args.threshold, "scaling_factor": args.scaling_factor}, ensure_ascii=False, indent=2))
+        settings = {
+            "planned_runs": planned,
+            "outer_lr_policy": "fixed",
+            "meta_epochs": args.meta_epochs,
+            "fine_tune_epochs": args.fine_tune_epochs,
+        }
+        print(json.dumps(settings, indent=2))
         return
 
     results: list[dict[str, object]] = []

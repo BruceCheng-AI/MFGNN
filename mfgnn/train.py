@@ -1,488 +1,988 @@
-﻿from __future__ import annotations
-
-import contextlib
-import copy
-import csv
-import json
+# 基本库
+import os
 import random
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Dict, Iterable, List, Sequence, Tuple
-
 import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import itertools
+from copy import deepcopy
+
+# PyTorch 相关
 import torch
 import torch.nn as nn
-from torch.optim import Optimizer
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader, Subset
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch import amp
 from torch.optim.lr_scheduler import OneCycleLR
-from torch.utils.data import DataLoader, Dataset, Subset
+try:
+    from lion_pytorch import Lion
+except ModuleNotFoundError as exc:
+    if exc.name != "lion_pytorch":
+        raise
+    from .lion import Lion
+
+# 自定义模型和方法
+from .fstgnn import FSTGNN
+
+# 进度条
 from tqdm import tqdm
 
-from .data import SCENARIO_CHANNELS, TARGET_NAMES, anomalous_indices_from_dataset, scenario_indices_from_dataset
+# sklearn 库
+from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 
-@dataclass
-class MetaTrainConfig:
-    meta_lr: float = 1e-3
-    fast_lr: float = 1e-3
-    epochs: int = 200
-    task_batch_size: int = 4
-    adapt_steps: int = 2
-    max_norm: float = 1.0
-    gcacs_threshold: float = 0.6
-    gcacs_scaling: float = 0.6
-    save_interval: int = 100
+def set_random_seed(seed):
+    """设置随机种子以保证结果可复现"""
+    random.seed(seed)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.enabled = False
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
-@dataclass
-class FineTuneConfig:
-    fast_lr: float = 5e-4
-    epochs: int = 15
-    patience: int = 5
-    min_lr: float = 1e-6
-    weight_decay: float = 1e-3
-    mixed_precision: bool = True
-    alpha: float = 0.8
-    beta: float = 0.15
-    gamma: float = 0.05
+def create_sequential_meta_tasks(data_loader, num_tasks=10):
+    """
+    将数据顺序地分割为 num_tasks 个元任务。
+    :param data_loader: DataLoader 对象
+    :param num_tasks: 要创建的元任务数量
+    :return: 元任务数据集列表，每个元任务是一个样本列表
+    """
+    # 收集所有样本
+    all_samples = []
+    for batch in data_loader:
+        batch_size = batch["target"].shape[0]
+        for i in range(batch_size):
+            sample = {key: batch[key][i] for key in batch}
+            all_samples.append(sample)
 
+    total_samples = len(all_samples)
+    task_size = total_samples // num_tasks
+    meta_tasks = []
 
-class Lion(Optimizer):
-    def __init__(self, params, lr: float = 1e-4, betas: Tuple[float, float] = (0.9, 0.99), weight_decay: float = 0.0):
-        defaults = dict(lr=lr, betas=betas, weight_decay=weight_decay)
-        super().__init__(params, defaults)
+    for i in range(num_tasks):
+        start_idx = i * task_size
+        if i == num_tasks - 1:
+            end_idx = total_samples  # 最后一个元任务包含剩余的所有样本
+        else:
+            end_idx = (i + 1) * task_size
+        task_samples = all_samples[start_idx:end_idx]
+        meta_tasks.append(task_samples)
 
-    @torch.no_grad()
-    def step(self, closure=None):
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
+    return meta_tasks
 
-        for group in self.param_groups:
-            lr = group["lr"]
-            beta1, beta2 = group["betas"]
-            weight_decay = group["weight_decay"]
-            for param in group["params"]:
-                if param.grad is None:
-                    continue
-                grad = param.grad
-                if weight_decay != 0:
-                    param.mul_(1 - lr * weight_decay)
-                state = self.state[param]
-                if len(state) == 0:
-                    state["exp_avg"] = torch.zeros_like(param)
-                exp_avg = state["exp_avg"]
-                update = exp_avg.mul(beta1).add(grad, alpha=1 - beta1).sign()
-                param.add_(update, alpha=-lr)
-                exp_avg.mul_(beta2).add_(grad, alpha=1 - beta2)
-        return loss
+# 将每个元任务的数据分割为支持集和查询集
+def split_task_data(task_data, support_ratio=0.8):
+    total_samples = len(task_data)
+    split_point = int(total_samples * support_ratio)
+    support_data = task_data[:split_point]
+    query_data = task_data[split_point:]
+    return support_data, query_data
 
+# 自定义的collate_fn
+def custom_collate_fn(batch):
+    collated_batch = {}
+    keys = batch[0].keys()
+    for key in keys:
+        if isinstance(batch[0][key], torch.Tensor):
+            collated_batch[key] = torch.stack([sample[key] for sample in batch], dim=0)
+        else:
+            collated_batch[key] = [sample[key] for sample in batch]
+    return collated_batch
 
-class TemporalLoss(nn.Module):
-    def __init__(self, alpha: float = 0.8, beta: float = 0.15, gamma: float = 0.05) -> None:
-        super().__init__()
-        self.mae = nn.L1Loss()
-        self.alpha = alpha
-        self.beta = beta
-        self.gamma = gamma
-
-    def temporal_smoothness_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        pred_diff = pred[:, 1:] - pred[:, :-1]
-        target_diff = target[:, 1:] - target[:, :-1]
-        return torch.mean((pred_diff - target_diff) ** 2)
-
-    def trend_consistency_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        pred_diff = pred[:, 1:] - pred[:, :-1]
-        target_diff = target[:, 1:] - target[:, :-1]
-        pred_sign = torch.sign(pred_diff)
-        target_sign = torch.sign(target_diff)
-        return torch.mean((pred_sign - target_sign) ** 2)
-
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        mae_loss = self.mae(pred, target)
-        smooth_loss = self.temporal_smoothness_loss(pred, target)
-        trend_loss = self.trend_consistency_loss(pred, target)
-        return self.alpha * mae_loss + self.beta * smooth_loss + self.gamma * trend_loss
-
-
-def save_json(payload: Dict, output_path: Path) -> None:
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-
-
-def subset_loader(dataset: Dataset, indices: Sequence[int], batch_size: int, shuffle: bool = False, num_workers: int = 0) -> DataLoader | None:
-    if not indices:
+# 创建任务加载器
+def create_task_loader(task_data, batch_size=16):
+    if len(task_data) == 0:
         return None
-    subset = Subset(dataset, list(indices))
-    return DataLoader(subset, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers)
+    class TaskDataset(Dataset):
+        def __init__(self, data_list):
+            self.data_list = data_list
+
+        def __len__(self):
+            return len(self.data_list)
+
+        def __getitem__(self, idx):
+            return self.data_list[idx]
+
+    dataset = TaskDataset(task_data)
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn)
+    return loader
+
+def meta_train(train_val_loader, hidden_dim, meta_lr, adapt_steps, epochs,
+               adjacency_matrix, device, forecast_horizon, seed):
+    # 设置随机种子
+    set_random_seed(seed)
+    # 模型架构参数
+    num_heads = 4
+    edge_hidden_dim = 32
+    num_layers = 2
+    dropout = 0.1
+
+    # 元学习超参数
+    max_norm = 1.0
+    task_batch_size = 4
+
+    # 将拟合窗口划分为 10 个元任务。
+    train_meta_tasks = create_sequential_meta_tasks(train_val_loader, num_tasks=10)
+
+    all_meta_tasks = train_meta_tasks
 
 
-def build_scenario_loaders(dataset: Dataset, batch_size: int, num_workers: int = 0) -> Dict[str, DataLoader | None]:
-    scenario_loaders: Dict[str, DataLoader | None] = {
-        "all_anomalous": subset_loader(
-            dataset,
-            anomalous_indices_from_dataset(dataset),
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-        )
-    }
-    for scenario_name in SCENARIO_CHANNELS:
-        scenario_loaders[scenario_name] = subset_loader(
-            dataset,
-            scenario_indices_from_dataset(dataset, scenario_name),
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-        )
-    return scenario_loaders
 
+    # 创建每个元任务的DataLoader
+    task_loaders = {}
+    for i, task_data in enumerate(all_meta_tasks):
+        task_name = f"task_{i}"
+        loader = create_task_loader(task_data)
+        if loader is not None:
+            task_loaders[task_name] = loader
+        else:
+            print(f"Meta Task '{task_name}' has no samples and will be skipped.")
 
-def create_sequential_meta_tasks(
-    dataset: Dataset,
-    num_tasks: int = 10,
-    support_ratio: float = 0.8,
-    batch_size: int = 16,
-    num_workers: int = 0,
-) -> List[Tuple[DataLoader, DataLoader]]:
-    total_samples = len(dataset)
-    if total_samples < 2:
-        raise ValueError("Not enough samples to create meta tasks.")
+    # 分割任务数据为支持集和查询集
+    task_support_query = {}
+    for i, task_data in enumerate(all_meta_tasks):
+        task_name = f"task_{i}"
+        support_data, query_data = split_task_data(task_data)
+        support_loader = create_task_loader(support_data)
+        query_loader = create_task_loader(query_data)
+        task_support_query[task_name] = {"support": support_loader, "query": query_loader}
 
-    task_size = max(1, total_samples // num_tasks)
-    tasks: List[Tuple[DataLoader, DataLoader]] = []
-    for task_id in range(num_tasks):
-        start_idx = task_id * task_size
-        end_idx = total_samples if task_id == num_tasks - 1 else min(total_samples, (task_id + 1) * task_size)
-        task_indices = list(range(start_idx, end_idx))
-        if len(task_indices) < 2:
-            continue
-        split_idx = int(len(task_indices) * support_ratio)
-        split_idx = max(1, min(split_idx, len(task_indices) - 1))
-        support_indices = task_indices[:split_idx]
-        query_indices = task_indices[split_idx:]
+    # 更新任务列表
+    tasks = [(v["support"], v["query"]) for v in task_support_query.values()]
 
-        support_loader = subset_loader(dataset, support_indices, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-        query_loader = subset_loader(dataset, query_indices, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-        if support_loader is not None and query_loader is not None:
-            tasks.append((support_loader, query_loader))
+    # 获取数据的维度信息
+    for batch in train_val_loader:
+        sample_time_seq = batch["time_seq"]
+        time_dim = sample_time_seq.shape[-1]
+        dyna_traffic_seq = batch["dyna_traffic"]
+        var_dim_dyna = dyna_traffic_seq.shape[-1]
+        ext_weather_seq = batch["ext_weather"]
+        var_dim_weather = ext_weather_seq.shape[-1]
+        ind_seq_seq = batch["ind_seq"]
+        event_dim = ind_seq_seq.shape[-1]
+        target_seq = batch["target"]
+        target_dim = target_seq.shape[-1]
+        node_array = batch["node"]
+        node_feature_dim = node_array.shape[-1]
+        break  # 只需要获取一次即可
 
-    if not tasks:
-        raise ValueError("No valid meta tasks were created.")
-    return tasks
-
-
-def _build_named_adamw(model: nn.Module, lr: float) -> torch.optim.AdamW:
-    param_groups = [{"params": [param], "name": name, "lr": lr} for name, param in model.named_parameters()]
-    return torch.optim.AdamW(param_groups, lr=lr)
-
-
-def compute_gradient_cosine_similarity(model: nn.Module) -> Dict[str, Dict[str, float]]:
-    gradients = {}
-    for name, param in model.named_parameters():
-        if param.requires_grad and param.grad is not None:
-            gradients[name] = param.grad.reshape(-1)
-
-    layer_names = list(gradients.keys())
-    cosine_similarities = {name: {} for name in layer_names}
-    for index_i, name_i in enumerate(layer_names):
-        grad_i = gradients[name_i]
-        for index_j, name_j in enumerate(layer_names):
-            if index_i >= index_j:
-                continue
-            grad_j = gradients[name_j]
-            if grad_i.shape != grad_j.shape:
-                continue
-            if grad_i.norm() == 0 or grad_j.norm() == 0:
-                cosine_similarity = 0.0
-            else:
-                cosine_similarity = torch.nn.functional.cosine_similarity(grad_i, grad_j, dim=0).item()
-            cosine_similarities[name_i][name_j] = cosine_similarity
-            cosine_similarities[name_j][name_i] = cosine_similarity
-    return cosine_similarities
-
-
-def adjust_learning_rates_gcacs(
-    model: nn.Module,
-    optimizer: torch.optim.AdamW,
-    threshold: float,
-    scaling_factor: float,
-    base_lr: float,
-) -> None:
-    cosine_similarities = compute_gradient_cosine_similarity(model)
-    scaling_factors = {name: 1.0 for name, _ in model.named_parameters()}
-    for name, similarities in cosine_similarities.items():
-        for _, similarity in similarities.items():
-            if similarity < threshold:
-                scaling_factors[name] *= scaling_factor
-
-    for param_group in optimizer.param_groups:
-        name = param_group.get("name")
-        if name in scaling_factors:
-            param_group["lr"] = base_lr * scaling_factors[name]
-
-
-def _move_batch_to_device(batch: Dict[str, torch.Tensor], device: torch.device) -> Dict[str, torch.Tensor]:
-    return {key: value.to(device) for key, value in batch.items()}
-
-
-def _forward_batch(model: nn.Module, batch: Dict[str, torch.Tensor], adjacency_matrix: torch.Tensor) -> torch.Tensor:
-    return model(
-        dyna_traffic=batch["dyna_traffic"],
-        ext_weather=batch["ext_weather"],
-        time_seq=batch["time_seq"],
-        ind_seq=batch["ind_seq"],
-        ind_hor=batch["ind_hor"],
-        adjacency_matrix=adjacency_matrix,
-        node_array=batch["node"],
-        time_hor=batch["time_hor"],
+    model = FSTGNN(
+        node_feature_dim=node_feature_dim,
+        var_dim_dyna=var_dim_dyna,
+        var_dim_weather=var_dim_weather,
+        event_dim=event_dim,
+        time_dim=time_dim,
+        hidden_dim=hidden_dim,
+        num_heads=num_heads,
+        target_dim=target_dim,
+        edge_hidden_dim=edge_hidden_dim,
+        num_layers=num_layers,
+        dropout=dropout
     )
 
-
-def meta_train_reptile(
-    model: nn.Module,
-    tasks: Sequence[Tuple[DataLoader, DataLoader]],
-    device: torch.device,
-    adjacency_matrix: torch.Tensor,
-    output_dir: Path,
-    config: MetaTrainConfig,
-) -> Tuple[nn.Module, List[float]]:
-    output_dir = Path(output_dir)
-    checkpoint_dir = output_dir / "mfgnn_checkpoints"
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    torch.backends.cudnn.enabled = False
+    model = model.to(device)
+    adjacency_matrix_tensor = torch.tensor(adjacency_matrix, dtype=torch.float32).to(device)
 
     criterion = nn.L1Loss()
-    meta_optimizer = _build_named_adamw(model, lr=config.meta_lr)
-    meta_loss_history: List[float] = []
 
-    for epoch in range(1, config.epochs + 1):
+    param_groups = [
+        {"params": [param], "name": name} for name, param in model.named_parameters()
+    ]
+    meta_optimizer = optim.AdamW(param_groups, lr=meta_lr)
+
+    meta_loss_history = []
+
+    # 创建输出目录
+    output_dir = f"../output/Meta-FSTGNN_{hidden_dim}_{forecast_horizon}"
+    os.makedirs(output_dir, exist_ok=True)
+
+    for epoch in range(1, epochs + 1):
         model.train()
-        selected_tasks = random.sample(list(tasks), min(config.task_batch_size, len(tasks)))
-        delta_accumulators = {name: torch.zeros_like(param, device=device) for name, param in model.named_parameters()}
         total_meta_loss = 0.0
+        selected_tasks = random.sample(tasks, min(task_batch_size, len(tasks)))
 
-        for support_loader, query_loader in selected_tasks:
-            task_model = copy.deepcopy(model).to(device)
-            task_optimizer = torch.optim.AdamW(task_model.parameters(), lr=config.fast_lr)
-            task_loss = 0.0
+        for task_idx, (support_loader, query_loader) in enumerate(selected_tasks):
+            initial_state = {name: param.clone() for name, param in model.state_dict().items()}
+            task_model = FSTGNN(
+                node_feature_dim=node_feature_dim,
+                var_dim_dyna=var_dim_dyna,
+                var_dim_weather=var_dim_weather,
+                event_dim=event_dim,
+                time_dim=time_dim,
+                hidden_dim=hidden_dim,
+                num_heads=num_heads,
+                target_dim=target_dim,
+                edge_hidden_dim=edge_hidden_dim,
+                num_layers=num_layers,
+                dropout=dropout
+            ).to(device)
+            task_model.load_state_dict(initial_state)
 
-            for _ in range(config.adapt_steps):
-                combined_batches: Iterable[Dict[str, torch.Tensor]] = list(support_loader) + list(query_loader)
-                for batch in combined_batches:
-                    batch = _move_batch_to_device(batch, device)
-                    task_optimizer.zero_grad(set_to_none=True)
-                    outputs = _forward_batch(task_model, batch, adjacency_matrix)
-                    loss = nn.L1Loss()(outputs, batch["target"])
+            task_optimizer = optim.AdamW(task_model.parameters(), lr=meta_lr)
+
+            for step in range(adapt_steps):
+                combined_loader = itertools.chain(support_loader, query_loader)
+                for data_batch in combined_loader:
+                    data_batch = {key: value.to(device) for key, value in data_batch.items()}
+                    task_optimizer.zero_grad()
+                    outputs = task_model(
+                        dyna_traffic=data_batch["dyna_traffic"],
+                        ext_weather=data_batch["ext_weather"],
+                        time_seq=data_batch["time_seq"],
+                        ind_seq=data_batch["ind_seq"],
+                        ind_hor=data_batch["ind_hor"],
+                        adjacency_matrix=adjacency_matrix_tensor,
+                        node_array=data_batch["node"],
+                        time_hor=data_batch["time_hor"]
+                    )
+                    loss = criterion(outputs, data_batch["target"])
                     loss.backward()
                     task_optimizer.step()
-                    task_loss = float(loss.item())
 
-            with torch.no_grad():
-                task_state = task_model.state_dict()
-                for name, param in model.named_parameters():
-                    delta_accumulators[name].add_(param.data - task_state[name].data)
-            total_meta_loss += task_loss
+            for name, param in model.named_parameters():
+                if param.grad is None:
+                    param.grad = torch.zeros_like(param)
+                param.grad.data = param.data - task_model.state_dict()[name]
 
-        meta_optimizer.zero_grad(set_to_none=True)
-        for name, param in model.named_parameters():
-            param.grad = delta_accumulators[name] / max(1, len(selected_tasks))
-        torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_norm)
-        adjust_learning_rates_gcacs(
-            model=model,
-            optimizer=meta_optimizer,
-            threshold=config.gcacs_threshold,
-            scaling_factor=config.gcacs_scaling,
-            base_lr=config.meta_lr,
-        )
+            total_meta_loss += loss.item()
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+
         meta_optimizer.step()
+        meta_optimizer.zero_grad()
 
-        avg_meta_loss = total_meta_loss / max(1, len(selected_tasks))
-        meta_loss_history.append(float(avg_meta_loss))
+        avg_meta_loss = total_meta_loss / len(selected_tasks)
+        meta_loss_history.append(avg_meta_loss)
+        print(f"Epoch {epoch}/{epochs}, Meta Loss: {avg_meta_loss:.4f}")
 
-        if epoch % config.save_interval == 0 or epoch == config.epochs:
-            checkpoint_path = checkpoint_dir / f"mfgnn_meta_epoch{epoch}.pt"
-            torch.save(model.state_dict(), checkpoint_path)
+    # 保存训练结果和模型
+    df_meta_loss = pd.DataFrame({
+        'Epoch': range(1, epochs + 1),
+        'Meta_Loss': meta_loss_history,
+    })
 
-    history_csv = output_dir / "mfgnn_meta_loss_history.csv"
-    with history_csv.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["epoch", "meta_loss"])
-        for epoch, loss in enumerate(meta_loss_history, start=1):
-            writer.writerow([epoch, loss])
+    csv_filename = os.path.join(output_dir, f'meta_loss_history.csv')
+    npy_filename = os.path.join(output_dir, f'meta_loss_history.npy')
+    plot_filename = os.path.join(output_dir, f'meta_loss_plot.png')
 
-    save_json(
-        {
-            "meta_train_config": asdict(config),
-            "meta_loss_history": meta_loss_history,
-        },
-        output_dir / "mfgnn_meta_history.json",
-    )
-    return model, meta_loss_history
+    df_meta_loss.to_csv(csv_filename, index=False)
+    print(f"Meta Loss history saved to '{csv_filename}'.")
 
+    np.save(npy_filename, np.array(meta_loss_history))
+    print(f"Meta Loss history saved to '{npy_filename}'.")
+
+    plt.figure(figsize=(10, 6))
+    plt.plot(range(1, epochs + 1), meta_loss_history, label='Meta Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('Meta Loss')
+    plt.title('Meta Loss Over Epochs')
+    plt.legend()
+    plt.grid(True)
+    plt.savefig(plot_filename)
+    plt.close()
+    print(f"Meta Loss plot saved to '{plot_filename}'.")
+
+    # 保存训练好的模型
+    model_filename = os.path.join(output_dir, 'trained_model.pth')
+    torch.save(model.state_dict(), model_filename)
+    print(f"Trained model saved to '{model_filename}'.")
+
+    return model, output_dir
+
+
+# 创建一个函数来根据场景标记筛选数据索引
+def get_indices_by_scenario(indicator_seq):
+
+    indicator_seq = torch.tensor(indicator_seq)
+
+    # 计算场景标记
+    scenario_mask = (indicator_seq != 0).any(dim=(1, 2))
+    indices = torch.nonzero(scenario_mask).squeeze()
+    return indices
+
+
+def make_parameters_leaf(model):
+    """确保模型参数是叶子张量并保留梯度"""
+    for param in model.parameters():
+        param.requires_grad_(True)
+        if not param.is_leaf:
+            param.retain_grad()
 
 def fine_tune_model(
-    model: nn.Module,
-    fine_tune_loader: DataLoader,
-    device: torch.device,
-    adjacency_matrix: torch.Tensor,
-    config: FineTuneConfig,
-) -> Tuple[nn.Module, List[float]]:
-    if fine_tune_loader is None or len(fine_tune_loader) == 0:
-        raise ValueError("fine_tune_loader is empty.")
+    model,
+    fine_tune_loader,
+    fast_lr,
+    device,
+    adjacency_matrix,
+    epochs=1,
+    patience=10,
+    min_lr=1e-6,
+    weight_decay=0.01,
+    mixed_precision=False,
+    *,
+    seed,
+):
+    # 设置随机种子
+    set_random_seed(seed)
+    learner = deepcopy(model)
+    make_parameters_leaf(learner)
+    learner.to(device)
 
-    criterion = TemporalLoss(alpha=config.alpha, beta=config.beta, gamma=config.gamma)
-    optimizer = Lion(model.parameters(), lr=config.fast_lr * 0.1, weight_decay=config.weight_decay)
-    total_steps = max(1, config.epochs * len(fine_tune_loader))
-    scheduler = OneCycleLR(
-        optimizer,
-        max_lr=config.fast_lr,
-        total_steps=total_steps,
-        pct_start=0.2,
-        div_factor=10.0,
-        final_div_factor=100.0,
-        anneal_strategy="cos",
+    criterion = nn.L1Loss()
+
+    optimizer = Lion(
+        learner.parameters(),
+        lr=fast_lr * 0.1,    # Lion通常使用较低学习率
+        weight_decay=weight_decay
     )
 
-    amp_enabled = config.mixed_precision and device.type == "cuda"
-    scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
-    best_loss = float("inf")
-    patience_counter = 0
-    best_state = copy.deepcopy(model.state_dict())
-    train_losses: List[float] = []
+    total_steps = epochs * len(fine_tune_loader)
+    scheduler = OneCycleLR(
+        optimizer,
+        max_lr=fast_lr,
+        total_steps=total_steps,
+        pct_start=0.2,            # 20%时间用于预热
+        div_factor=10.0,          # 初始学习率 = max_lr/10
+        final_div_factor=100.0,   # 最终学习率 = max_lr/1000
+        anneal_strategy='cos'     # 使用余弦退火策略
+    )
 
-    for _ in range(config.epochs):
-        model.train()
+    scaler = amp.GradScaler() if mixed_precision and device.type == 'cuda' else None
+    best_loss = float('inf')
+    patience_counter = 0
+    best_model_state = None
+
+    # 用于记录训练过程
+    train_losses = []
+
+    learner.train()
+
+    for epoch in range(1, epochs + 1):
         epoch_loss = 0.0
+
+        # 使用tqdm进度条
+        loop = tqdm(fine_tune_loader, desc=f"Epoch {epoch}/{epochs}")
         batch_count = 0
-        progress = tqdm(fine_tune_loader, desc="Fine-tune", leave=False)
-        for batch in progress:
-            batch = _move_batch_to_device(batch, device)
+
+        for batch in loop:
+            batch = {key: value.to(device) for key, value in batch.items()}
             optimizer.zero_grad(set_to_none=True)
 
-            autocast_context = torch.cuda.amp.autocast(enabled=amp_enabled) if amp_enabled else contextlib.nullcontext()
-            with autocast_context:
-                outputs = _forward_batch(model, batch, adjacency_matrix)
+            with amp.autocast(device_type='cuda', enabled=mixed_precision and device.type == 'cuda'):
+                outputs = learner(
+                    dyna_traffic=batch["dyna_traffic"],
+                    ext_weather=batch["ext_weather"],
+                    time_seq=batch["time_seq"],
+                    ind_seq=batch["ind_seq"],
+                    ind_hor=batch["ind_hor"],
+                    adjacency_matrix=adjacency_matrix,
+                    node_array=batch["node"],
+                    time_hor=batch["time_hor"]
+                )
                 loss = criterion(outputs, batch["target"])
 
-            if amp_enabled:
+            if mixed_precision and device.type == 'cuda':
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm=5.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm=5.0)
                 optimizer.step()
 
+            # 在每个batch后更新学习率
             scheduler.step()
-            batch_loss = float(loss.item())
+
+            current_lr = optimizer.param_groups[0]['lr']
+            batch_loss = loss.item()
             epoch_loss += batch_loss
             batch_count += 1
-            progress.set_postfix(loss=batch_loss, lr=optimizer.param_groups[0]["lr"])
 
-        avg_epoch_loss = epoch_loss / max(1, batch_count)
+            # 更新进度条信息
+            loop.set_postfix(loss=batch_loss, lr=current_lr)
+
+        avg_epoch_loss = epoch_loss / batch_count
         train_losses.append(avg_epoch_loss)
 
+        # 每个epoch输出综合信息
+        print(f"Epoch {epoch}/{epochs} - Avg Loss: {avg_epoch_loss:.4f} - LR: {optimizer.param_groups[0]['lr']:.6f}")
+
+        # Early stopping检查
         if avg_epoch_loss < best_loss:
             best_loss = avg_epoch_loss
             patience_counter = 0
-            best_state = copy.deepcopy(model.state_dict())
+            best_model_state = learner.state_dict().copy()
+            print(f"✓ 保存新的最佳模型 (Loss: {best_loss:.4f})")
         else:
             patience_counter += 1
-            if patience_counter >= config.patience:
+            print(f"✗ 损失未改善 ({patience_counter}/{patience})")
+            if patience_counter >= patience:
+                print(f"Early stopping at epoch {epoch}")
+                if best_model_state is not None:
+                    learner.load_state_dict(best_model_state)
+                    print(f"已加载最佳模型 (Loss: {best_loss:.4f})")
                 break
 
-    model.load_state_dict(best_state)
-    return model, train_losses
+    # 确保使用最佳模型
+    if best_model_state is not None and patience_counter >= patience:
+        learner.load_state_dict(best_model_state)
+
+    # 打印训练损失趋势
+    print(f"训练损失历史: {[round(loss, 4) for loss in train_losses]}")
+
+    return learner
 
 
-def _denormalize_outputs(
-    outputs: torch.Tensor,
-    targets: torch.Tensor,
-    stats: Dict[str, np.ndarray],
-    device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    target_mean = torch.tensor(stats["target_mean"], dtype=torch.float32, device=device).unsqueeze(0)
-    target_std = torch.tensor(stats["target_std"], dtype=torch.float32, device=device).unsqueeze(0)
-    outputs_original = outputs * target_std + target_mean
-    targets_original = targets * target_std + target_mean
-    return outputs_original, targets_original
+def evaluate(learner, test_loader, device, adjacency_matrix,stats):
 
+    learner.eval()
 
-def compute_metrics(outputs: torch.Tensor, targets: torch.Tensor) -> Dict[str, float]:
-    outputs_np = outputs.reshape(-1).cpu().numpy()
-    targets_np = targets.reshape(-1).cpu().numpy()
-    diff = targets_np - outputs_np
-    mae = float(np.mean(np.abs(diff)))
-    mse = float(np.mean(diff**2))
-    rmse = float(np.sqrt(mse))
-    mape = float(np.mean(np.abs(diff) / (targets_np + 0.1)) * 100.0)
-    return {
-        "mae": round(mae, 2),
-        "mse": round(mse, 2),
-        "rmse": round(rmse, 2),
-        "mape": round(mape, 2),
-    }
+    # 准备目标的均值和标准差用于逆正则化
+    target_mean = torch.tensor(stats["target_mean"], dtype=torch.float32).to(device)
+    target_std = torch.tensor(stats["target_std"], dtype=torch.float32).to(device)
 
+    # 添加 batch 维度，以便在计算中广播
+    target_mean = target_mean.unsqueeze(0)  # 形状：[1, forecast_horizon, num_nodes, feature_dim]
+    target_std = target_std.unsqueeze(0)
 
-def collect_predictions(
-    model: nn.Module,
-    data_loader: DataLoader,
-    device: torch.device,
-    adjacency_matrix: torch.Tensor,
-    stats: Dict[str, np.ndarray],
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    if data_loader is None or len(data_loader) == 0:
-        raise ValueError("data_loader is empty.")
-
-    model.eval()
+    # 用于存储所有预测值和目标值
     all_outputs = []
     all_targets = []
+
+
     with torch.no_grad():
-        for batch in tqdm(data_loader, desc="Evaluate", leave=False):
-            batch = _move_batch_to_device(batch, device)
-            outputs = _forward_batch(model, batch, adjacency_matrix)
-            outputs_original, targets_original = _denormalize_outputs(outputs, batch["target"], stats, device)
+        loop = tqdm(test_loader, desc="Evaluating")
+        for batch in loop:
+            batch = {key: value.to(device) for key, value in batch.items()}
+
+            # 前向传播
+            outputs = learner(
+                dyna_traffic=batch["dyna_traffic"],
+                ext_weather=batch["ext_weather"],
+                time_seq=batch["time_seq"],
+                ind_seq=batch["ind_seq"],
+                ind_hor=batch["ind_hor"],
+                adjacency_matrix=adjacency_matrix,
+                node_array=batch["node"],
+                time_hor=batch["time_hor"]
+            )
+
+            targets = batch["target"]
+
+            # 逆正则化
+            outputs_original = outputs * target_std + target_mean
+            target_original = targets * target_std + target_mean
+
+            # 将预测值和真实值添加到列表中
             all_outputs.append(outputs_original.cpu())
-            all_targets.append(targets_original.cpu())
+            all_targets.append(target_original.cpu())
 
-    return torch.cat(all_outputs, dim=0), torch.cat(all_targets, dim=0)
+    # 将所有批次的数据拼接在一起
+    all_outputs = torch.cat(all_outputs, dim=0)
+    all_targets = torch.cat(all_targets, dim=0)
+
+    # 展平数据以计算指标
+    outputs_flat = all_outputs.view(-1).numpy()
+    targets_flat = all_targets.view(-1).numpy()
+
+    # 计算指标
+
+    # 计算指标
+    mae = mean_absolute_error(targets_flat, outputs_flat)
+    mse = mean_squared_error(targets_flat, outputs_flat)
+    rmse = np.sqrt(mse)
+
+    # 计算 MAPE (避免除零问题)
+    mape = np.mean(np.abs((targets_flat - outputs_flat) / (targets_flat + 0.1))) * 100  # 以百分比表示
+
+    # 均保留2位小数
+    mae = round(mae, 2)
+    rmse = round(rmse, 2)
+    mse = round(mse, 2)
+    mape = round(mape, 2)
+
+    # 保留两位小数的输出格式
+    print(f"Validation Results - MAE: {mae:.2f}, RMSE: {rmse:.2f}, MSE: {mse:.2f}, MAPE: {mape:.2f}%")
+
+    return mae, mse, rmse, mape,targets_flat,outputs_flat
+
+# 创建一个函数来获取测试数据中某个场景的样本索引
+def get_test_indices_by_scenario(indicator_seq):
+    indicator_seq = torch.tensor(indicator_seq)
+
+    scenario_mask = (indicator_seq != 0).any(dim=(1, 2))
+    indices = torch.nonzero(scenario_mask).squeeze()
+    return indices
+
+def fine_tune_and_evaluate(model, train_loader, test_loader, scenario_name, fast_lr, device, adjacency_matrix, epochs, stats, output_dir, seed):
+    print(f"\nFine-tuning on {scenario_name} Scenario")
+
+    # 微调模型
+    fine_tuned_learner = fine_tune_model(
+        model=model,
+        fine_tune_loader=train_loader,
+        fast_lr=fast_lr,
+        device=device,
+        adjacency_matrix=adjacency_matrix,
+        epochs=epochs,
+        patience=10,
+        min_lr=1e-6,
+        weight_decay=0.001,
+        mixed_precision=False,
+        seed=seed,
+    )
+
+    # 在测试集上评估
+    print(f"\nEvaluating on {scenario_name} Scenario")
+    mae, mse, rmse, mape, targets_flat, outputs_flat = evaluate(
+        learner=fine_tuned_learner,
+        test_loader=test_loader,
+        device=device,
+        adjacency_matrix=adjacency_matrix,
+        stats=stats
+    )
+
+    # 创建输出目录
+    scenario_output_dir = os.path.join(output_dir, scenario_name)
+    os.makedirs(scenario_output_dir, exist_ok=True)
+
+    # 保存数据
+    targets_flat_filename = os.path.join(scenario_output_dir, 'targets_flat.npy')
+    outputs_flat_filename = os.path.join(scenario_output_dir, 'outputs_flat.npy')
+
+    np.save(targets_flat_filename, targets_flat)
+    np.save(outputs_flat_filename, outputs_flat)
+
+    print(f"Saved targets_flat to '{targets_flat_filename}'")
+    print(f"Saved outputs_flat to '{outputs_flat_filename}'")
+
+    return mae, mse, rmse, mape, targets_flat, outputs_flat
+
+def evaluate2(learner, test_loader, device, adjacency_matrix, stats, return_indices=False):
+    learner.eval()
+
+    # 准备目标的均值和标准差用于逆正则化
+    target_mean = torch.tensor(stats["target_mean"], dtype=torch.float32).to(device)
+    target_std = torch.tensor(stats["target_std"], dtype=torch.float32).to(device)
+
+    # 添加 batch 维度，以便在计算中广播
+    target_mean = target_mean.unsqueeze(0)  # 形状：[1, forecast_horizon, num_nodes, feature_dim]
+    target_std = target_std.unsqueeze(0)
+
+    # 用于存储所有预测值和目标值
+    all_outputs = []
+    all_targets = []
+    all_indices = []  # 用于存储原始数据集中的索引
+
+    # 对于 Subset 和 DataLoader，我们可以通过 dataset 的原始索引获取每个样本的原始数据集索引
+    # test_loader.dataset 应该是一个 Subset, Subset.dataset 是原始数据集
+    # test_loader.dataset.indices 是子集对应原始数据集的索引列表。
+
+    subset_indices = test_loader.dataset.indices if hasattr(test_loader.dataset, 'indices') else None
+
+    loop = tqdm(test_loader, desc="Evaluating")
+    start_idx = 0
+    for batch in loop:
+        batch_size = batch["target"].shape[0]
+
+        # 获取该batch对应的原始数据集索引（如果是 Subset 则通过 subset_indices[start_idx:start_idx+batch_size]）
+        if subset_indices is not None:
+            current_indices = subset_indices[start_idx:start_idx+batch_size]
+        else:
+            # 如果不是subset，则假定是完整数据集，索引即为[start_idx, ...]
+            current_indices = list(range(start_idx, start_idx+batch_size))
+
+        batch = {key: value.to(device) for key, value in batch.items()}
+
+        # 前向传播
+        with torch.no_grad():
+            outputs = learner(
+                dyna_traffic=batch["dyna_traffic"],
+                ext_weather=batch["ext_weather"],
+                time_seq=batch["time_seq"],
+                ind_seq=batch["ind_seq"],
+                ind_hor=batch["ind_hor"],
+                adjacency_matrix=adjacency_matrix,
+                node_array=batch["node"],
+                time_hor=batch["time_hor"]
+            )
+
+        targets = batch["target"]
+
+        # 逆正则化
+        outputs_original = outputs * target_std + target_mean
+        target_original = targets * target_std + target_mean
+
+        all_outputs.append(outputs_original.cpu())
+        all_targets.append(target_original.cpu())
+        all_indices.extend(current_indices)
+
+        start_idx += batch_size
+
+    # 将所有批次的数据拼接在一起
+    all_outputs = torch.cat(all_outputs, dim=0)
+    all_targets = torch.cat(all_targets, dim=0)
+
+    # 展平数据以计算整体指标
+    outputs_flat = all_outputs.view(-1).numpy()
+    targets_flat = all_targets.view(-1).numpy()
+
+    # 计算总体指标
+    from sklearn.metrics import mean_absolute_error, mean_squared_error
+    import numpy as np
+    mae = mean_absolute_error(targets_flat, outputs_flat)
+    mse = mean_squared_error(targets_flat, outputs_flat)
+    rmse = np.sqrt(mse)
+    mape = np.mean(np.abs((targets_flat - outputs_flat) / (targets_flat + 0.1))) * 100  # 避免除0
+
+    # 保留两位小数
+    mae = round(mae, 2)
+    rmse = round(rmse, 2)
+    mse = round(mse, 2)
+    mape = round(mape, 2)
+
+    print(f"Validation Results - MAE: {mae:.2f}, RMSE: {rmse:.2f}, MSE: {mse:.2f}, MAPE: {mape:.2f}%")
+
+    if return_indices:
+        return all_outputs, all_targets, all_indices
+    else:
+        return mae, mse, rmse, mape
 
 
-def evaluate_loader(
-    model: nn.Module,
-    data_loader: DataLoader,
-    device: torch.device,
-    adjacency_matrix: torch.Tensor,
-    stats: Dict[str, np.ndarray],
-) -> Dict[str, Dict[str, float]]:
-    outputs, targets = collect_predictions(model, data_loader, device, adjacency_matrix, stats)
-    metrics = {"overall": compute_metrics(outputs, targets)}
-    for target_index, target_name in enumerate(TARGET_NAMES):
-        metrics[target_name] = compute_metrics(outputs[:, :, :, target_index], targets[:, :, :, target_index])
-    return metrics
+def compute_metrics(outputs, targets):
+    outputs_flat = outputs.view(-1).cpu().numpy()
+    targets_flat = targets.view(-1).cpu().numpy()
+
+    mae = mean_absolute_error(targets_flat, outputs_flat)
+    mse = mean_squared_error(targets_flat, outputs_flat)
+    rmse = np.sqrt(mse)
+    mape = np.mean(np.abs((targets_flat - outputs_flat) / (targets_flat + 0.1))) * 100
+
+    mae = round(mae, 2)
+    mse = round(mse, 2)
+    rmse = round(rmse, 2)
+    mape = round(mape, 2)
+
+    return mae, mse, rmse, mape
+
+def filter_by_scenario(all_outputs, all_targets, all_indices, scenario_set):
+    scenario_mask = [idx in scenario_set for idx in all_indices]
+    scenario_mask = np.array(scenario_mask)
+    scenario_outputs = all_outputs[scenario_mask]
+    scenario_targets = all_targets[scenario_mask]
+    return scenario_outputs, scenario_targets
 
 
-def evaluate_scenario_loaders(
-    model: nn.Module,
-    scenario_loaders: Dict[str, DataLoader | None],
-    device: torch.device,
-    adjacency_matrix: torch.Tensor,
-    stats: Dict[str, np.ndarray],
-) -> Dict[str, Dict[str, Dict[str, float]]]:
-    metrics = {}
-    for scenario_name, loader in scenario_loaders.items():
-        if loader is None:
-            continue
-        metrics[scenario_name] = evaluate_loader(
-            model=model,
-            data_loader=loader,
-            device=device,
-            adjacency_matrix=adjacency_matrix,
-            stats=stats,
-        )
-    return metrics
 
+def fine_tune(model,train_val_loader,test_loader,epochs,fast_lr,adjacency_matrix,outputs_dir,stats,seed):
+    device = next(model.parameters()).device
+    adjacency_matrix_tensor = torch.tensor(adjacency_matrix, dtype=torch.float32).to(device)
+    batch_size = 4
+
+    # 提取测试集中的数据
+    test_dataset = test_loader.dataset
+
+    # 提取预测序列的场景标记 [num_samples, forecast_horizon, num_nodes, 3]
+    ind_hor_test = test_dataset.data["ind_hor_seq"]
+
+    # 提取场景标记序列，非0表示异常天气、大型赛事或节假日
+    alert_weather_seq_test = ind_hor_test[:, :, :, 0]
+    holiday_seq_test = ind_hor_test[:, :, :, 1]
+    event_seq_test = ind_hor_test[:, :, :, 2]
+
+    # 提取训练集中的数据
+    train_dataset = train_val_loader.dataset
+
+    # 提取预测序列的场景标记 [num_samples, forecast_horizon, num_nodes, 3]
+    ind_hor_train = train_dataset.data["ind_hor_seq"]
+
+    # 提取场景标记序列，非0表示异常天气、大型赛事或节假日
+    alert_weather_seq_train = ind_hor_train[:, :, :, 0]
+    holiday_seq_train = ind_hor_train[:, :, :, 1]
+    event_seq_train = ind_hor_train[:, :, :, 2]
+
+    # 获取异常天气的样本索引
+    alert_weather_indices = get_indices_by_scenario(alert_weather_seq_train)
+
+    # 获取节假日的样本索引
+    holiday_indices = get_indices_by_scenario(holiday_seq_train)
+
+    # 获取大型赛事的样本索引
+    event_indices = get_indices_by_scenario(event_seq_train)
+
+    # 获取异常天气的测试样本索引
+    alert_weather_test_indices = get_test_indices_by_scenario(alert_weather_seq_test)
+
+    # 获取节假日的测试样本索引
+    holiday_test_indices = get_test_indices_by_scenario(holiday_seq_test)
+
+    # 获取大型赛事的测试样本索引
+    event_test_indices = get_test_indices_by_scenario(event_seq_test)
+
+    # 创建测试数据的子集
+    alert_weather_test_dataset = Subset(test_dataset, alert_weather_test_indices.tolist())
+    holiday_test_dataset = Subset(test_dataset, holiday_test_indices.tolist())
+    event_test_dataset = Subset(test_dataset, event_test_indices.tolist())
+
+    # 创建 DataLoader
+    alert_weather_test_loader = DataLoader(
+        alert_weather_test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0
+    )
+
+    holiday_test_loader = DataLoader(
+        holiday_test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0
+    )
+
+    event_test_loader = DataLoader(
+        event_test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0
+    )
+
+    # 获取每个场景的训练样本索引
+    alert_weather_indices = get_indices_by_scenario(alert_weather_seq_train)
+    holiday_indices = get_indices_by_scenario(holiday_seq_train)
+    event_indices = get_indices_by_scenario(event_seq_train)
+
+    # 创建每个场景的微调数据子集
+    alert_weather_train_dataset = Subset(train_dataset, alert_weather_indices.tolist())
+    holiday_train_dataset = Subset(train_dataset, holiday_indices.tolist())
+    event_train_dataset = Subset(train_dataset, event_indices.tolist())
+
+    # 创建每个场景的微调 DataLoader
+    alert_weather_train_loader = DataLoader(
+        alert_weather_train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0
+    )
+
+    holiday_train_loader = DataLoader(
+        holiday_train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0
+    )
+
+    event_train_loader = DataLoader(
+        event_train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0
+    )
+
+  # 在异常天气场景下微调和评估
+    fine_tune_and_evaluate(
+        model=model,
+        train_loader=alert_weather_train_loader,
+        test_loader=alert_weather_test_loader,
+        scenario_name="Abnormal Weather",
+        fast_lr=fast_lr,
+        device=device,
+        adjacency_matrix=adjacency_matrix_tensor,
+        epochs=epochs,
+        stats = stats,
+        output_dir=outputs_dir,
+        seed=seed,
+    )
+
+
+    # 在节假日场景下微调和评估
+    fine_tune_and_evaluate(
+        model=model,
+        train_loader=holiday_train_loader,
+        test_loader=holiday_test_loader,
+        scenario_name="Holiday",
+        fast_lr=fast_lr,
+        device=device,
+        adjacency_matrix=adjacency_matrix_tensor,
+        epochs=epochs,
+        stats = stats,
+        output_dir=outputs_dir,
+        seed=seed,
+    )
+
+    # 在大型赛事场景下微调和评估
+    fine_tune_and_evaluate(
+        model=model,
+        train_loader=event_train_loader,
+        test_loader=event_test_loader,
+        scenario_name="Major Event",
+
+        fast_lr=fast_lr,
+        device=device,
+        adjacency_matrix=adjacency_matrix_tensor,
+        epochs=epochs,
+        stats = stats,
+        output_dir=outputs_dir,
+        seed=seed,
+    )
+
+    # 在全量测试集场景下微调和评估（没有筛选的情况）
+    full_test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    fine_tune_and_evaluate(
+        model=model,
+        train_loader=train_val_loader,
+        test_loader=full_test_loader,
+        scenario_name="Full Test Set",
+        fast_lr=fast_lr,
+        device=device,
+        adjacency_matrix=adjacency_matrix_tensor,
+        epochs=epochs,
+        stats = stats,
+        output_dir=outputs_dir,
+        seed=seed,
+    )
+
+    # 合并场景的训练数据
+    all_train_indices = torch.unique(torch.cat([alert_weather_indices, holiday_indices,event_indices]))
+    all_train_dataset = Subset(train_dataset, all_train_indices.tolist())
+
+    # 合并场景的测试数据
+    all_test_indices = torch.unique(torch.cat([alert_weather_test_indices, holiday_test_indices, event_test_indices]))
+    all_test_dataset = Subset(test_dataset, all_test_indices.tolist())
+
+    # 创建合并后的 DataLoader
+    all_train_loader = DataLoader(
+        all_train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0
+    )
+
+    all_test_loader = DataLoader(
+        all_test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0
+    )
+
+    # 微调模型
+    fine_tuned_learner = fine_tune_model(
+        model=model,
+        fine_tune_loader=all_train_loader,
+        fast_lr=fast_lr,
+        device=device,
+        adjacency_matrix=adjacency_matrix_tensor,
+        epochs=epochs,
+        patience=10,
+        min_lr=1e-6,
+        weight_decay=0.001,
+        mixed_precision=False,
+        seed=seed,
+    )
+
+    all_outputs, all_targets, all_indices = evaluate2(
+        learner=fine_tuned_learner,
+        test_loader=all_test_loader,
+        device=device,
+        adjacency_matrix=adjacency_matrix_tensor,
+        stats=stats,
+        return_indices=True
+    )
+
+    # 展平数据以计算指标
+    outputs_flat = all_outputs.view(-1).numpy()
+    targets_flat = all_targets.view(-1).numpy()
+
+    # 创建输出目录
+    scenario_output_dir = os.path.join(outputs_dir, 'all_events')
+    os.makedirs(scenario_output_dir, exist_ok=True)
+
+    # 保存数据
+    targets_flat_filename = os.path.join(scenario_output_dir, 'targets_flat.npy')
+    outputs_flat_filename = os.path.join(scenario_output_dir, 'outputs_flat.npy')
+
+    np.save(targets_flat_filename, targets_flat)
+    np.save(outputs_flat_filename, outputs_flat)
+
+    # all_indices 是 all_test_dataset 对应于 test_dataset 的原始索引，因为 all_test_dataset 是 test_dataset 的子集
+    # 我们已有以下原始场景索引（相对于 test_dataset）：
+    # alert_weather_test_indices, holiday_test_indices, event_test_indices
+
+    print('Evaluating on ALL Events Set Scenario')
+    alert_set = set(alert_weather_test_indices.tolist())
+    holiday_set = set(holiday_test_indices.tolist())
+    event_set = set(event_test_indices.tolist())
+
+    # 异常天气场景
+    alert_outputs, alert_targets = filter_by_scenario(all_outputs, all_targets, all_indices, alert_set)
+    mae, mse, rmse, mape = compute_metrics(alert_outputs, alert_targets)
+    print(f"Alert Weather Scenario - MAE: {mae}, RMSE: {rmse}, MSE: {mse}, MAPE: {mape}%")
+
+    # 节假日场景
+    holiday_outputs, holiday_targets = filter_by_scenario(  all_outputs, all_targets, all_indices, holiday_set)
+    mae, mse, rmse, mape = compute_metrics(holiday_outputs, holiday_targets)
+    print(f"Holiday Scenario - MAE: {mae}, RMSE: {rmse}, MSE: {mse}, MAPE: {mape}%")
+
+    # 大型赛事场景
+    event_outputs, event_targets = filter_by_scenario(all_outputs, all_targets, all_indices, event_set)
+    mae, mse, rmse, mape = compute_metrics(event_outputs, event_targets)
+    print(f"Event Scenario - MAE: {mae}, RMSE: {rmse}, MSE: {mse}, MAPE: {mape}%")
+
+
+    # 异常天气场景
+    alert_outputs, alert_targets = filter_by_scenario(all_outputs, all_targets, all_indices, alert_set)
+
+    # 分离 traffic_speed 和 TPI
+    alert_traffic_outputs = alert_outputs[:, :, :, 0]
+    alert_traffic_targets = alert_targets[:, :, :, 0]
+    alert_TPI_outputs = alert_outputs[:, :, :, 1]
+    alert_TPI_targets = alert_targets[:, :, :, 1]
+
+    # 计算 traffic_speed 的指标
+    traffic_mae, traffic_mse, traffic_rmse, traffic_mape = compute_metrics(alert_traffic_outputs, alert_traffic_targets)
+    print(f"异常天气场景 - Traffic Speed - MAE: {traffic_mae:.2f}, RMSE: {traffic_rmse:.2f}, MSE: {traffic_mse:.2f}, MAPE: {traffic_mape:.2f}%")
+
+    # 计算 TPI 的指标
+    TPI_mae, TPI_mse, TPI_rmse, TPI_mape = compute_metrics(alert_TPI_outputs, alert_TPI_targets)
+    print(f"异常天气场景 - TPI - MAE: {TPI_mae:.2f}, RMSE: {TPI_rmse:.2f}, MSE: {TPI_mse:.2f}, MAPE: {TPI_mape:.2f}%")
+
+    # 节假日场景
+    holiday_outputs, holiday_targets = filter_by_scenario(all_outputs, all_targets, all_indices, holiday_set)
+
+    # 分离变量
+    holiday_traffic_outputs = holiday_outputs[:, :, :, 0]
+    holiday_traffic_targets = holiday_targets[:, :, :, 0]
+    holiday_TPI_outputs = holiday_outputs[:, :, :, 1]
+    holiday_TPI_targets = holiday_targets[:, :, :, 1]
+
+    # 计算 traffic_speed 的指标
+    traffic_mae, traffic_mse, traffic_rmse, traffic_mape = compute_metrics(holiday_traffic_outputs, holiday_traffic_targets)
+    print(f"节假日场景 - Traffic Speed - MAE: {traffic_mae:.2f}, RMSE: {traffic_rmse:.2f}, MSE: {traffic_mse:.2f}, MAPE: {traffic_mape:.2f}%")
+
+    # 计算 TPI 的指标
+    TPI_mae, TPI_mse, TPI_rmse, TPI_mape = compute_metrics(holiday_TPI_outputs, holiday_TPI_targets)
+    print(f"节假日场景 - TPI - MAE: {TPI_mae:.2f}, RMSE: {TPI_rmse:.2f}, MSE: {TPI_mse:.2f}, MAPE: {TPI_mape:.2f}%")
+
+    # 大型赛事场景
+    event_outputs, event_targets = filter_by_scenario(all_outputs, all_targets, all_indices, event_set)
+
+    # 分离变量
+    event_traffic_outputs = event_outputs[:, :, :, 0]
+    event_traffic_targets = event_targets[:, :, :, 0]
+    event_TPI_outputs = event_outputs[:, :, :, 1]
+    event_TPI_targets = event_targets[:, :, :, 1]
+
+    # 计算 traffic_speed 的指标
+    traffic_mae, traffic_mse, traffic_rmse, traffic_mape = compute_metrics(event_traffic_outputs, event_traffic_targets)
+    print(f"大型赛事场景 - Traffic Speed - MAE: {traffic_mae:.2f}, RMSE: {traffic_rmse:.2f}, MSE: {traffic_mse:.2f}, MAPE: {traffic_mape:.2f}%")
+
+    # 计算 TPI 的指标
+    TPI_mae, TPI_mse, TPI_rmse, TPI_mape = compute_metrics(event_TPI_outputs, event_TPI_targets)
+    print(f"大型赛事场景 - TPI - MAE: {TPI_mae:.2f}, RMSE: {TPI_rmse:.2f}, MSE: {TPI_mse:.2f}, MAPE: {TPI_mape:.2f}%")
