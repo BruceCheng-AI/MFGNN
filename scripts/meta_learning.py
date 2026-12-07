@@ -145,7 +145,7 @@ def adjust_learning_rates_gcacs(model, optimizer, threshold, scaling_factor,meta
             original_lr = meta_lr  # 恢复原始元学习率作为基准
             param_group['lr'] = original_lr * scaling_factors[name]
 
-def meta_learing(train_val_loader, hidden_dim, meta_lr, adapt_steps, epochs, adjacency_matrix, threshold, scaling_factor,device,forecast_horizon):
+def meta_learing(train_val_loader, hidden_dim, meta_lr, adapt_steps, epochs, adjacency_matrix, threshold, scaling_factor,device,forecast_horizon, use_gcacs=False):
     # 设置随机种子
     set_random_seed(42)
     # 模型架构参数
@@ -224,14 +224,13 @@ def meta_learing(train_val_loader, hidden_dim, meta_lr, adapt_steps, epochs, adj
 
     criterion = nn.L1Loss()
 
-    params = list(model.parameters())
-    param_groups = []
-    for i, param in enumerate(params):
-        param_name = f'param_{i}'
-        param_groups.append({'params': [param], 'name': param_name})
+    param_groups = [
+        {"params": [param], "name": name} for name, param in model.named_parameters()
+    ]
     meta_optimizer = optim.AdamW(param_groups, lr=meta_lr)
 
     meta_loss_history = []
+    gcacs_lr_history = []
 
     # 创建输出目录
     output_dir = f"../output/Meta-FSTGNN_{hidden_dim}_{forecast_horizon}_{threshold}_{scaling_factor}"
@@ -289,6 +288,11 @@ def meta_learing(train_val_loader, hidden_dim, meta_lr, adapt_steps, epochs, adj
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
 
+        if use_gcacs:
+            adjust_learning_rates_gcacs(model, meta_optimizer, threshold, scaling_factor, meta_lr)
+            group_lrs = [group["lr"] for group in meta_optimizer.param_groups]
+            gcacs_lr_history.append((min(group_lrs), max(group_lrs)))
+
         meta_optimizer.step()
         meta_optimizer.zero_grad()
 
@@ -303,6 +307,9 @@ def meta_learing(train_val_loader, hidden_dim, meta_lr, adapt_steps, epochs, adj
         'Threshold': threshold,
         'Scaling_Factor': scaling_factor
     })
+
+    if gcacs_lr_history:
+        df_meta_loss["Min_group_lr"], df_meta_loss["Max_group_lr"] = zip(*gcacs_lr_history)
 
     csv_filename = os.path.join(output_dir, f'meta_loss_history.csv')
     npy_filename = os.path.join(output_dir, f'meta_loss_history.npy')

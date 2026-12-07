@@ -381,6 +381,7 @@ def run_one(args: argparse.Namespace, config: str, seed: int) -> dict[str, objec
             "val_ratio": args.val_ratio,
             "meta_lr": args.meta_lr,
             "meta_epochs": args.meta_epochs,
+            "outer_lr_policy": "gcacs" if args.gcacs else "fixed",
             "threshold": args.threshold,
             "scaling_factor": args.scaling_factor,
             "adapt_steps": args.adapt_steps,
@@ -435,6 +436,7 @@ def run_one(args: argparse.Namespace, config: str, seed: int) -> dict[str, objec
             adapt_steps=args.adapt_steps,
             epochs=args.meta_epochs,
             adjacency_matrix=adjacency_matrix,
+            use_gcacs=args.gcacs,
             threshold=args.threshold,
             scaling_factor=args.scaling_factor,
             device=device,
@@ -499,6 +501,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--meta-lr", type=float, default=1e-3)
     parser.add_argument("--meta-epochs", type=int, default=400)
     parser.add_argument("--threshold", "--gcacs-threshold", type=float, default=0.2)
+    parser.add_argument("--gcacs", action="store_true", help="Apply gradient-cosine scaling to the outer AdamW step; write runs under the gcacs subdirectory.")
     parser.add_argument("--scaling-factor", type=float, default=0.6)
     parser.add_argument("--adapt-steps", type=int, default=2)
     parser.add_argument("--fine-tune-epochs", type=int, default=3)
@@ -516,8 +519,10 @@ def main() -> None:
     configs = parse_csv(args.configs)
     seeds = parse_int_csv(args.seeds)
     planned = [{"config": config, "horizon": parse_config(config)[0], "hidden_dim": parse_config(config)[1], "seed": seed} for config, seed in iter_requested_runs(configs, seeds)]
+    if args.gcacs:
+        args.output_root = args.output_root / "gcacs"
     if args.dry_run:
-        print(json.dumps({"planned_runs": planned}, ensure_ascii=False, indent=2))
+        print(json.dumps({"planned_runs": planned, "outer_lr_policy": "gcacs" if args.gcacs else "fixed", "meta_epochs": args.meta_epochs, "fine_tune_epochs": args.fine_tune_epochs, "threshold": args.threshold, "scaling_factor": args.scaling_factor}, ensure_ascii=False, indent=2))
         return
 
     results: list[dict[str, object]] = []
