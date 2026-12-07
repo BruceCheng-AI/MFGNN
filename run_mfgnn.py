@@ -393,8 +393,8 @@ def run_one(args: argparse.Namespace, config: str, seed: int) -> dict[str, objec
             "num_layers": 2,
             "dropout": 0.1,
         },
-        "seed_note": "This runner seeds Python random, NumPy, PyTorch CPU/CUDA, and monkeypatches the old hard-coded seed calls.",
-        "legacy_note": "Old notebook outputs may not be bitwise reproduced because the original helper did not seed Python random.",
+        "seed_note": "The run seed applies to Python, NumPy and PyTorch (CPU and CUDA).",
+        "legacy_note": "Earlier notebooks left Python random unseeded.",
     }
     write_json(manifest_path, manifest)
 
@@ -488,7 +488,7 @@ def iter_requested_runs(configs: Iterable[str], seeds: Iterable[int]):
 
 def parse_args() -> argparse.Namespace:
     root = workspace_root()
-    parser = argparse.ArgumentParser(description="Reproduce the archived IJTST MFGNN runs.")
+    parser = argparse.ArgumentParser(description="Train and evaluate MFGNN on StreetSZ.")
     parser.add_argument("--data-dir", "--dataset-dir", type=Path, default=root / "StreetSZ")
     parser.add_argument("--output-root", type=Path, default=root / "paper_runs")
     parser.add_argument("--configs", type=str, default="h4_hd64,h8_hd64")
@@ -501,7 +501,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--meta-lr", type=float, default=1e-3)
     parser.add_argument("--meta-epochs", type=int, default=400)
     parser.add_argument("--threshold", "--gcacs-threshold", type=float, default=0.2)
-    parser.add_argument("--gcacs", action="store_true", help="Apply gradient-cosine scaling to the outer AdamW step; write runs under the gcacs subdirectory.")
+    parser.add_argument("--gcacs", action="store_true", help="Scale outer AdamW learning rates by gradient cosine similarity.")
     parser.add_argument("--scaling-factor", type=float, default=0.6)
     parser.add_argument("--adapt-steps", type=int, default=2)
     parser.add_argument("--fine-tune-epochs", type=int, default=3)
@@ -530,7 +530,7 @@ def main() -> None:
     args.output_root.mkdir(parents=True, exist_ok=True)
     for config, seed in iter_requested_runs(configs, seeds):
         try:
-            print(f"Running source MFGNN config={config} seed={seed}")
+            print(f"Training MFGNN config={config} seed={seed}")
             result = run_one(args, config, seed)
             results.append(result)
             print(json.dumps(result, ensure_ascii=False, indent=2))
