@@ -2,7 +2,7 @@
 
 Code and data for *Multi-source Graph Meta-learning for Few-Shot Traffic Forecasting under Anomalous Events*.
 
-## Reproduce the results
+## Quick start
 
 Install the dependencies with Python 3.10 or later and check the saved predictions against the reported scores.
 
@@ -11,13 +11,28 @@ python -m pip install -r requirements.txt
 python verify_release.py
 ```
 
-To rerun the paper experiments from the repository root, use:
+Start training from the repository root:
 
 ```sh
 python run_mfgnn.py
 ```
 
-The runner uses `mfgnn/preprocessing.py` to build the StreetSZ windows and `mfgnn/train.py` for meta-training and fine-tuning. Results are saved in `paper_runs/`. See the [training settings](docs/training.md) for optional configurations and a short test run.
+Results are saved in `paper_runs/`. For a one-epoch run, see the [short test command](docs/training.md).
+
+## Default training settings
+
+| Setting | Command-line option | Default |
+| --- | --- | --- |
+| Input history | `--sequence-length` | 8 steps (24 h) |
+| Forecast horizons and hidden size | `--configs` | `h4_hd64,h8_hd64` (12 h and 24 h, 64 hidden units each) |
+| Random seeds | `--seeds` | `0,1,2` |
+| Meta-training epochs | `--meta-epochs` | 400 |
+| Inner and outer AdamW learning rate | `--meta-lr` | 0.001 |
+| Inner adaptation steps per task | `--adapt-steps` | 2 |
+| Fine-tuning epochs | `--fine-tune-epochs` | 3 |
+| Peak fine-tuning learning rate | `--fast-lr` | 0.0005 |
+
+Fine-tuning uses Lion with a OneCycleLR schedule and L1 loss.
 
 ## StreetSZ
 
